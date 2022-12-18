@@ -9579,6 +9579,9 @@ with pkgs;
   mfcl3770cdwlpr = (callPackage ../misc/cups/drivers/brother/mfcl3770cdw { }).driver;
   mfcl3770cdwcupswrapper = (callPackage ../misc/cups/drivers/brother/mfcl3770cdw { }).cupswrapper;
 
+  mfc6490cwcupswrapper = callPackage ../misc/cups/drivers/mfc6490cwcupswrapper { };
+  mfc6490cwlpr = callPackage ../misc/cups/drivers/mfc6490cwlpr { };
+
   samsung-unified-linux-driver = samsung-unified-linux-driver_4_01_17;
 
   sane-backends = callPackage ../applications/graphics/sane/backends (config.sane or { });
@@ -9586,6 +9589,8 @@ with pkgs;
   sane-drivers = callPackage ../applications/graphics/sane/drivers.nix { };
 
   sc-controller = sc-controller_0;
+
+  brscan3 = callPackage ../applications/graphics/sane/backends/brscan3 { };
 
   selinuxPackages = recurseIntoAttrs (callPackage ../os-specific/linux/selinux { });
 
