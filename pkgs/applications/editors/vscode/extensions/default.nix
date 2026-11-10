@@ -365,8 +365,8 @@ let
         mktplcRef = {
           publisher = "arktypeio";
           name = "arkdark";
-          version = "6.6.1";
-          hash = "sha256-+jTZeGkJkWeOQONXup9Bbfe6FGHQwDD4Cn6POLddUPE=";
+          version = "6.6.2";
+          hash = "sha256-WHFIK6Fd1LkYq3p4zxUTDdIGx78cccDjIp0AZqU1PPI=";
         };
         meta = {
           description = "Syntax highlighting and inline errors for ArkType";
@@ -500,8 +500,8 @@ let
         mktplcRef = {
           publisher = "banacorn";
           name = "agda-mode";
-          version = "0.10.12";
-          hash = "sha256-XfRc8NEHWOZmDInwy/X9Qe7ehGFZU1GBy9//mUd5g3E=";
+          version = "0.12.0";
+          hash = "sha256-I3zzZhlmQr5BytiN/B+hB8AfDhZ46cNE5bFQQKs2J0w=";
         };
         meta = {
           changelog = "https://marketplace.visualstudio.com/items/banacorn.agda-mode/changelog";
@@ -1763,8 +1763,8 @@ let
         mktplcRef = {
           name = "vscode-jest-runner";
           publisher = "firsttris";
-          version = "0.4.151";
-          hash = "sha256-5r1TRPf0ONr/csRywlQy0UV5jf1arsHq0EJh1RRx1Pc=";
+          version = "0.4.152";
+          hash = "sha256-aMbVCJSI8KCpKQwyRL+kmn/LiCElGnlBZgdre3XzepA=";
         };
         meta = {
           description = "Simple way to run or debug a single (or multiple) tests from context-menu";
@@ -5352,8 +5352,8 @@ let
         mktplcRef = {
           name = "csharp-ls";
           publisher = "vytautassurvila";
-          version = "0.0.36";
-          hash = "sha256-WQB6GJewHBMz9bphrJ65IZTg75kkWuBvIvA+Co9aX04=";
+          version = "0.0.37";
+          hash = "sha256-nbPKobmrXZS/5BGvmJEuxkKirIuS2zi/ghXIjs598ys=";
         };
         meta = {
           changelog = "https://github.com/vytautassurvila/vscode-csharp-ls/blob/master/CHANGELOG.md";

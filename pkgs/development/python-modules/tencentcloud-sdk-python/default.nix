@@ -11,14 +11,14 @@
 
 buildPythonPackage (finalAttrs: {
   pname = "tencentcloud-sdk-python";
-  version = "3.1.221";
+  version = "3.1.223";
   pyproject = true;
 
   src = fetchFromGitHub {
     owner = "TencentCloud";
     repo = "tencentcloud-sdk-python";
     tag = finalAttrs.version;
-    hash = "sha256-hrFp+4LBWAJyZtrEHLuZexttW1W4o9YMNkqJjwUidVU=";
+    hash = "sha256-p40MOEqPnCSZLqE0k20BOVLUnJyS7n7R0NQjAZ+snX0=";
   };
 
   build-system = [ setuptools ];

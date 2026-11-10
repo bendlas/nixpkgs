@@ -144,6 +144,7 @@
   ./i18n/input-method/uim.nix
   ./image/images.nix
   ./installer/tools/tools.nix
+  ./installer/mounted-install/mounted-install.nix
   ./misc/assertions.nix
   ./misc/crashdump.nix
   ./misc/documentation.nix
@@ -325,6 +326,7 @@
   ./programs/quark-goldleaf.nix
   ./programs/renderdoc.nix
   ./programs/rog-control-center.nix
+  ./programs/rpcs3.nix
   ./programs/rush.nix
   ./programs/rust-motd.nix
   ./programs/ryzen-monitor-ng.nix
@@ -863,6 +865,8 @@
   ./services/matrix/mautrix-whatsapp.nix
   ./services/matrix/mjolnir.nix
   ./services/matrix/pantalaimon.nix
+  ./services/matrix/policyserv-setup-bot.nix
+  ./services/matrix/policyserv.nix
   ./services/matrix/rust-federation-tester.nix
   ./services/matrix/synapse-auto-compressor.nix
   ./services/matrix/synapse.nix
@@ -1904,6 +1908,7 @@
   ./services/web-apps/twenty.nix
   ./services/web-apps/umami.nix
   ./services/web-apps/vikunja.nix
+  ./services/web-apps/vscodium-server.nix
   ./services/web-apps/wakapi.nix
   ./services/web-apps/wanderer.nix
   ./services/web-apps/wealthfolio.nix
