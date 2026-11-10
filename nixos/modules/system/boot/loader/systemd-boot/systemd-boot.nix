@@ -186,11 +186,12 @@ in
 
         This option can also be used to control the sorting of NixOS specialisations.
 
-        By default, specialisations inherit the sort key of their parent generation
-        and will have the same value for both the sort-key and the version (i.e. the generation number),
-        systemd-boot will therefore sort them based on their file name, meaning that
-        in your boot menu you will have each main generation directly followed by
-        its specialisations sorted alphabetically by their names.
+        By default, specialisations inherit the sort key of their parent generation.
+        The boot entries for a generation receive deterministic version strings:
+        the main entry uses the generation number, and specialisations use a
+        version suffix derived from the generation number and their alphabetically
+        sorted name. systemd-boot therefore puts each main generation directly
+        before its specialisations, which are sorted alphabetically by name.
 
         If you want a different ordering for a specialisation, you can override
         its sort-key which will cause the specialisation to be uncoupled from its
