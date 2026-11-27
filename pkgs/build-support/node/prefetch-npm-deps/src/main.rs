@@ -16,6 +16,7 @@ use url::Url;
 use walkdir::WalkDir;
 
 mod cacache;
+mod lock;
 mod parse;
 mod util;
 
@@ -158,42 +159,25 @@ fn fetch_packuments(
                     let normalized_data =
                         normalize_packument(&package_name, &packument_data, &requested_versions)?;
 
-                    // Write whichever variant is missing (upsert handles dedup).
+                    // Write whichever variant is missing; `put` skips the ones a peer
+                    // process has added in the meantime.
                     // npm's make-fetch-happen uses the URL-encoded form for cache keys
                     // e.g., "https://registry.npmjs.org/@types%2freact-dom" not "@types/react-dom"
                     // We must use the encoded form in both the cache key string AND the metadata URL
-                    if !cache.has_with_headers(&key, CORGI_DOC) {
+                    for accept in [CORGI_DOC, FULL_DOC] {
                         cache
                             .put(
                                 key.clone(),
                                 packument_url.clone(),
-                                &normalized_data,
                                 None, // Packuments don't have integrity hashes
                                 Some(ReqHeaders {
-                                    accept: String::from(CORGI_DOC),
+                                    accept: String::from(accept),
                                 }),
+                                || Ok(normalized_data.clone()),
                             )
                             .map_err(|e| {
                                 anyhow!(
-                                    "couldn't insert packument cache entry (corgi) for {package_name}: {e:?}"
-                                )
-                            })?;
-                    }
-
-                    if !cache.has_with_headers(&key, FULL_DOC) {
-                        cache
-                            .put(
-                                key.clone(),
-                                packument_url.clone(),
-                                &normalized_data,
-                                None,
-                                Some(ReqHeaders {
-                                    accept: String::from(FULL_DOC),
-                                }),
-                            )
-                            .map_err(|e| {
-                                anyhow!(
-                                    "couldn't insert packument cache entry (full) for {package_name}: {e:?}"
+                                    "couldn't insert packument cache entry ({accept}) for {package_name}: {e:?}"
                                 )
                             })?;
                     }
@@ -471,17 +455,17 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
 
-        let tarball = package
-            .tarball()
-            .map_err(|e| anyhow!("couldn't fetch {} at {}: {e:?}", package.name, package.url))?;
-
         cache
             .put(
                 key,
-                package.url,
-                &tarball,
+                package.url.clone(),
                 integrity,
                 None, // tarballs don't need special request headers
+                || {
+                    package.tarball().map_err(|e| {
+                        anyhow!("couldn't fetch {} at {}: {e:?}", package.name, package.url)
+                    })
+                },
             )
             .map_err(|e| anyhow!("couldn't insert cache entry for {}: {e:?}", package.name))?;
 
@@ -498,6 +482,8 @@ fn main() -> anyhow::Result<()> {
         fetch_packuments(&cache, package_versions)?;
         fs::write(out.join(".fetcher-version"), format!("{fetcher_version}"))?;
     }
+
+    cache.cleanup();
 
     fs::write(out.join("package-lock.json"), lock_content)?;
 
