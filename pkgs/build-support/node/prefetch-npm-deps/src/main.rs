@@ -1,6 +1,6 @@
 #![warn(clippy::pedantic)]
 
-use crate::cacache::{Cache, Key, ReqHeaders};
+use crate::cacache::{Cache, Content, Key, ReqHeaders};
 use anyhow::{anyhow, bail};
 use log::info;
 use rayon::prelude::*;
@@ -167,13 +167,13 @@ fn fetch_packuments(
                     for accept in [CORGI_DOC, FULL_DOC] {
                         cache
                             .put(
-                                key.clone(),
+                                &key,
                                 packument_url.clone(),
                                 None, // Packuments don't have integrity hashes
                                 Some(ReqHeaders {
                                     accept: String::from(accept),
                                 }),
-                                || Ok(normalized_data.clone()),
+                                || Ok(Content::hashed(normalized_data.clone())),
                             )
                             .map_err(|e| {
                                 anyhow!(
@@ -450,21 +450,28 @@ fn main() -> anyhow::Result<()> {
         let integrity = package.integrity().map(ToString::to_string);
 
         // Skip download if this dependency is already in the cache (reentrant prefetch).
-        if cache.has(&key, integrity.as_deref()) {
+        if cache.has(&key, integrity.as_deref(), None) {
             info!("Skipping already-cached dependency: {}", package.name);
             return Ok(());
         }
 
         cache
             .put(
-                key,
+                &key,
                 package.url.clone(),
-                integrity,
+                integrity.clone(),
                 None, // tarballs don't need special request headers
                 || {
-                    package.tarball().map_err(|e| {
+                    let tarball = package.tarball().map_err(|e| {
                         anyhow!("couldn't fetch {} at {}: {e:?}", package.name, package.url)
-                    })
+                    })?;
+
+                    // A registry tarball is stored as whatever its lockfile declares; for a
+                    // git dependency the tarball is ours, so we hash it ourselves.
+                    match integrity.as_deref() {
+                        Some(integrity) => Content::with_integrity(integrity, tarball),
+                        None => Ok(Content::hashed(tarball)),
+                    }
                 },
             )
             .map_err(|e| anyhow!("couldn't insert cache entry for {}: {e:?}", package.name))?;
@@ -480,12 +487,16 @@ fn main() -> anyhow::Result<()> {
 
     if fetcher_version >= 2 {
         fetch_packuments(&cache, package_versions)?;
-        fs::write(out.join(".fetcher-version"), format!("{fetcher_version}"))?;
+        util::write_atomic(
+            out,
+            &out.join(".fetcher-version"),
+            fetcher_version.to_string().as_bytes(),
+        )?;
     }
 
     cache.cleanup();
 
-    fs::write(out.join("package-lock.json"), lock_content)?;
+    util::write_atomic(out, &out.join("package-lock.json"), lock_content.as_bytes())?;
 
     if print_hash {
         println!("{}", util::make_sri_hash(out)?);
