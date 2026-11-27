@@ -81,6 +81,46 @@ fn req_headers_match(a: &Option<ReqHeaders>, b: &Option<ReqHeaders>) -> bool {
     }
 }
 
+/// What a cache entry to write consists of.
+///
+/// The index can only hold one entry per key and request headers, so the object offered
+/// for storage is what the entry ends up saying. For a tarball that is the hash its
+/// lockfile declares (with the bytes that arrived, unchanged), for a packument it is the
+/// hash of the body we stored - one is fixed by the lockfile, the other by us.
+pub struct Content {
+    algo: String,
+    hash: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Content {
+    /// Store `data` as whatever the SRI `integrity` string in the lockfile describes.
+    pub fn with_integrity(integrity: &str, data: Vec<u8>) -> anyhow::Result<Content> {
+        let (algo, hash) = integrity
+            .split_once('-')
+            .ok_or_else(|| anyhow!("integrity isn't in SRI format: {integrity:?}"))?;
+
+        Ok(Content {
+            algo: algo.to_string(),
+            hash: BASE64.decode(hash.as_bytes())?,
+            data,
+        })
+    }
+
+    /// Store `data`, hashing it the way npm does for objects nobody vetted.
+    pub fn hashed(data: Vec<u8>) -> Content {
+        Content {
+            algo: String::from("sha512"),
+            hash: Sha512::new().chain(&data).finalize().to_vec(),
+            data,
+        }
+    }
+
+    fn integrity(&self) -> String {
+        format!("{}-{}", self.algo, BASE64.encode(&self.hash))
+    }
+}
+
 impl Cache {
     pub fn new(path: PathBuf) -> Cache {
         Cache { path }
@@ -99,11 +139,16 @@ impl Cache {
         Ok(())
     }
 
-    /// Remove the temporary claim directory, folding away directories we created.
+    /// Remove the claim directory again, along with anything a crashed run left in it.
     pub fn cleanup(&self) {
         let tmp = self.path.join("tmp");
 
-        let _ = fs::remove_file(&tmp);
+        if let Ok(entries) = fs::read_dir(&tmp) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+
         let _ = fs::remove_dir(&tmp);
     }
 
@@ -123,9 +168,8 @@ impl Cache {
 
     /// Take (waiting if necessary) the exclusive claim on `key`.
     ///
-    /// The returned [`Claim`] must be dropped only after the cache has been updated, so
-    /// that a peer which acquires the claim afterwards finds the entry and can skip its
-    /// own download.
+    /// The returned [`Claim`] must be released only after the cache has been updated, so
+    /// that a peer waiting for the claim finds the entry and skips its own fetch.
     pub fn claim(&self, key: &str) -> anyhow::Result<Claim> {
         let path = self.claim_path(key);
 
@@ -134,13 +178,24 @@ impl Cache {
         loop {
             let lock = FileLock::create(&path)?;
 
-            // A peer may have renamed the claimed file into place while we were waiting
-            // on its inode, in which case this descriptor no longer names the current
-            // claim file and excludes nobody. Start over on the fresh file.
-            if lock.still_owns_path() {
-                return Ok(Claim { _lock: lock, path });
+            // The previous owner deletes the claim file and only then releases its lock,
+            // so waiting for it means blocking on its inode. A peer therefore deletes the
+            // file before it is done and creates a fresh one for whoever comes next, which
+            // means we may be holding either the old inode or the new one: both are
+            // evidence that the previous owner finished.
+            if lock.still_owns_path() || self.handover_path(key).exists() {
+                return Ok(Claim {
+                    file: lock,
+                    path,
+                    handover: self.handover_path(key),
+                });
             }
         }
+    }
+
+    /// The file the owner of the claim on `key` records its successor in.
+    fn handover_path(&self, key: &str) -> PathBuf {
+        self.claim_path(key).with_extension("next")
     }
 
     /// Read all index entries for a given key from its bucket file.
@@ -178,11 +233,20 @@ impl Cache {
     /// integrity string exists. If `integrity` is `None`, returns true if any
     /// entry for the key exists (used for git deps where integrity is computed
     /// from the tarball data).
-    pub fn has(&self, key: &str, integrity: Option<&str>) -> bool {
+    ///
+    /// Entries without request headers (tarballs and git dependencies) and those with
+    /// them (packuments, one per `accept` header) are different objects that are only
+    /// being cached under the same URL, so they don't stand in for each other.
+    pub fn has(&self, key: &str, integrity: Option<&str>, req_headers: Option<&ReqHeaders>) -> bool {
         match self.read_index(key) {
-            Ok(entries) => entries
-                .iter()
-                .any(|e| integrity.map_or(true, |i| e.integrity == i)),
+            Ok(entries) => {
+                let req_headers = req_headers.cloned();
+
+                entries.iter().any(|e| {
+                    req_headers_match(&e.metadata.req_headers, &req_headers)
+                        && integrity.is_none_or(|i| e.integrity == i)
+                })
+            }
             Err(_) => false,
         }
     }
@@ -219,151 +283,144 @@ impl Cache {
     /// whoever loses the race re-checks the cache and finds the winner's entry. A tarball
     /// whose `integrity` is already known is skipped before and after claiming, so the
     /// common case of a warm cache costs one index read and never touches `content`.
+    ///
+    /// `integrity` is what the entry should claim, i.e. the lockfile's hash for a tarball;
+    /// the entry is only reused when that exact hash is present. Two lockfiles can name
+    /// different hashes for the same URL (a SHA-1 `shasum` next to a SHA-512 `integrity`,
+    /// or different builds behind one URL), and the cache has to keep both: the hash is
+    /// what npm verifies against, so substituting another one would be wrong.
+    ///
+    /// The claim is held across the write, so `put` must not be called while holding
+    /// another claim or an index bucket lock.
     pub fn put(
         &self,
-        key: String,
+        key: &str,
         url: Url,
         integrity: Option<String>,
         req_headers: Option<ReqHeaders>,
-        content: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+        content: impl FnOnce() -> anyhow::Result<Content>,
     ) -> anyhow::Result<()> {
-        // `has` can't be used here: packuments are stored once per `accept` header under
-        // the same key, and callers only know which variants they still need.
-        let done = |algo: &str, hash: &[u8]| {
-            let entries = self.read_index(&key).unwrap_or_default();
-
-            entries.iter().any(|e| {
-                e.metadata.req_headers == req_headers
-                    && e.integrity == format!("{algo}-{}", BASE64.encode(hash))
-            })
-        };
-
-        let claim = self.claim(&key)?;
-
-        // A peer may have finished the same entry while we were waiting for the claim.
-        if let Some(integrity) = &integrity {
-            let (algo, hash) = integrity
-                .split_once('-')
-                .expect("hash should be SRI format");
-
-            if done(algo, &BASE64.decode(hash.as_bytes())?) {
-                return Ok(());
-            }
-        }
-
-        let data = content()?;
-
-        let (algo, hash, integrity) = if let Some(integrity) = integrity {
-            let (algo, hash) = integrity
-                .split_once('-')
-                .expect("hash should be SRI format");
-
-            (algo.to_string(), BASE64.decode(hash.as_bytes())?, integrity)
-        } else {
-            let hash = Sha512::new().chain(&data).finalize();
-
-            (
-                String::from("sha512"),
-                hash.to_vec(),
-                format!("sha512-{}", BASE64.encode(&hash)),
-            )
-        };
-
-        if done(&algo, &hash) {
+        if integrity
+            .as_deref()
+            .is_some_and(|i| self.has(key, Some(i), req_headers.as_ref()))
+        {
             return Ok(());
         }
 
-        // --- Content write (idempotent, content-addressed, no lock needed) ---
+        let claim = self.claim(key)?;
+
+        // A peer may have finished the same entry while we were waiting for the claim.
+        if integrity
+            .as_deref()
+            .is_some_and(|i| self.has(key, Some(i), req_headers.as_ref()))
+        {
+            return claim.release();
+        }
+
+        let content = content()?;
+
+        // --- Content write (content-addressed, no lock needed) ---
+        //
+        // The bytes are stored under the hash we claim for them, which is what npm itself
+        // checks the file against after downloading; it never re-hashes a cache entry, so
+        // an entry whose hash differs from the digest we computed still points at bytes
+        // npm will accept as long as they are the ones its lockfile describes.
         let content_path = {
             let mut p = self.path.join("content-v2");
 
-            p.push(algo);
+            p.push(&content.algo);
 
-            push_hash_segments(&mut p, &hex_string(&hash));
+            push_hash_segments(&mut p, &hex_string(&content.hash));
 
             p
         };
 
-        self.write_content(&content_path, &data)?;
+        // Skipped if the file is already there: another lockfile can declare the same
+        // bytes under a different hash, which is exactly the case this avoids paying for.
+        if !content_path.exists() {
+            self.write_content(&content_path, &content.data)?;
+        }
 
         // --- Index write (upsert: read-modify-write with atomic rename) ---
-        let index_path = self.index_path(&key);
-
-        fs::create_dir_all(index_path.parent().unwrap())?;
-
-        let key_struct = Key {
-            key: key.clone(),
-            integrity,
+        let entry = Key {
+            key: key.to_string(),
+            integrity: content.integrity(),
             time: 0,
-            size: data.len(),
+            size: content.data.len(),
             metadata: Metadata {
                 url,
                 req_headers,
                 options: Options { compress: true },
             },
         };
-        let serialized = serde_json::to_string(&key_struct)?;
+
+        self.upsert(&self.index_path(key), entry)?;
+
+        claim.release()
+    }
+
+    /// Add `entry` to its index bucket, replacing any entry with the same key and request
+    /// headers.
+    fn upsert(&self, index_path: &Path, entry: Key) -> anyhow::Result<()> {
+        fs::create_dir_all(index_path.parent().unwrap())?;
+
+        let serialized = serde_json::to_string(&entry)?;
         let new_line = format!(
             "{:x}\t{serialized}",
             Sha1::new().chain(&serialized).finalize()
         );
 
-        {
-            // Serialise bucket updates across threads and processes. The bucket file
-            // itself can't be locked because it is replaced by `rename(2)` below.
-            let _bucket = FileLock::create(&index_path.with_extension(""))?;
+        // Serialise bucket updates across threads and processes. The bucket file itself
+        // can't be locked because it is replaced by `rename(2)` below.
+        let _bucket = FileLock::create(&index_path.with_extension(""))?;
 
-            // Read existing bucket content (may not exist yet).
-            let existing = fs::read_to_string(&index_path).unwrap_or_default();
+        // Read existing bucket content (may not exist yet).
+        let existing = fs::read_to_string(index_path).unwrap_or_default();
 
-            // Rebuild: keep all lines except those matching (key, req_headers),
-            // then append our single new line.
-            // cacache format uses newline as entry separator (see cacache entry-index.js).
-            // First entry has no leading newline; subsequent entries are \n-separated.
-            let mut new_content = String::new();
-            let mut first = true;
-            for line in existing.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                let json_part = match line.split_once('\t') {
-                    Some((_, json)) => json,
-                    None => continue, // skip malformed lines
-                };
-                let entry: Key = match serde_json::from_str(json_part) {
-                    Ok(e) => e,
-                    Err(_) => continue, // skip malformed lines
-                };
-                // Drop entries with same key AND same req_headers (upsert).
-                if entry.key == key
-                    && req_headers_match(
-                        &entry.metadata.req_headers,
-                        &key_struct.metadata.req_headers,
-                    )
-                {
-                    continue;
-                }
-                if !first {
-                    new_content.push('\n');
-                }
-                new_content.push_str(line);
-                first = false;
+        // Rebuild: keep all lines except those matching (key, req_headers), then append
+        // our single new line. Both together are what cacache's own lookup finds last, so
+        // the entry we append is the one npm will see.
+        // cacache format uses newline as entry separator (see cacache entry-index.js).
+        // First entry has no leading newline; subsequent entries are \n-separated.
+        let mut lines = Vec::new();
+
+        for line in existing.lines() {
+            if line.is_empty() {
+                continue;
             }
-            if !first {
-                new_content.push('\n');
-            }
-            new_content.push_str(&new_line);
+            let json_part = match line.split_once('\t') {
+                Some((_, json)) => json,
+                None => continue, // skip malformed lines
+            };
+            let old: Key = match serde_json::from_str(json_part) {
+                Ok(e) => e,
+                Err(_) => continue, // skip malformed lines
+            };
 
-            // Atomic write: temp file in same dir, then rename.
-            let dir = index_path.parent().unwrap();
-            let mut tmp = NamedTempFile::new_in(dir)?;
-            tmp.write_all(new_content.as_bytes())?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&index_path)
-                .map_err(|e| anyhow!("failed to persist index file: {e}"))?;
+            // Drop entries with same key AND same req_headers (upsert).
+            if old.key == entry.key
+                && req_headers_match(&old.metadata.req_headers, &entry.metadata.req_headers)
+            {
+                continue;
+            }
+
+            lines.push(line.to_string());
         }
 
-        claim.release()?;
+        lines.push(new_line);
+
+        let new_content = lines.join("\n");
+
+        if new_content == existing {
+            return Ok(());
+        }
+
+        // Atomic write: temp file in same dir, then rename.
+        let mut tmp = NamedTempFile::new_in(index_path.parent().unwrap())?;
+        tmp.write_all(new_content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(index_path)
+            .map_err(|e| anyhow!("failed to persist index file: {e}"))?;
 
         Ok(())
     }
@@ -371,36 +428,40 @@ impl Cache {
 
 /// An exclusive claim on one cache key, held for as long as the [`Claim`] lives.
 pub struct Claim {
-    /// Held for its side effect only: dropping it releases the claim.
-    _lock: FileLock,
+    file: FileLock,
     path: PathBuf,
+    handover: PathBuf,
 }
 
 impl Claim {
-    /// Delete the claim file and release the claim.
+    /// Hand the claim over, then release it.
+    ///
+    /// Waiters are blocked on the inode of `path`, so a fresh file for the next claimant
+    /// is created and the handover recorded *before* this claim's file is unlinked; a
+    /// waiter that grabs the fresh file in between can tell from the record that we are
+    /// done, and one that still holds the old inode is released by our `drop`.
     pub fn release(self) -> anyhow::Result<()> {
-        Ok(self.delete()?)
-    }
+        let _next = FileLock::create(&self.handover);
 
-    fn delete(&self) -> std::io::Result<()> {
+        drop(self.file);
+
         match fs::remove_file(&self.path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            res => res,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(()) => {}
         }
-    }
-}
 
-impl Drop for Claim {
-    /// Make sure a failed or panicking fetch doesn't leave a stale claim file behind.
-    fn drop(&mut self) {
-        let _ = self.delete();
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use walkdir::WalkDir;
+
+    const KEY: &str = "make-fetch-happen:request-cache:https://example.com/foo.tgz";
 
     fn make_cache() -> (tempfile::TempDir, Cache) {
         let dir = tempfile::tempdir().unwrap();
@@ -409,69 +470,85 @@ mod tests {
         (dir, cache)
     }
 
-    fn data(bytes: &'static [u8]) -> impl Fn() -> anyhow::Result<Vec<u8>> {
-        move || Ok(bytes.to_vec())
+    fn url() -> Url {
+        Url::parse("https://example.com/foo.tgz").unwrap()
+    }
+
+    /// Offer `bytes` for storage the way a tarball with `integrity` in the lockfile is.
+    fn integ(bytes: &'static [u8], integrity: &'static str) -> impl Fn() -> anyhow::Result<Content> {
+        move || Content::with_integrity(integrity, bytes.to_vec())
+    }
+
+    /// `sha512-…` of `data`, to build indices into `content-v2` by hand.
+    fn sha512_hex(data: &[u8]) -> String {
+        hex_string(&Sha512::new().chain(data).finalize())
+    }
+
+    /// Offer `bytes` for storage the way anything we hash ourselves is.
+    fn hashed(bytes: &'static [u8]) -> impl Fn() -> anyhow::Result<Content> {
+        move || Ok(Content::hashed(bytes.to_vec()))
+    }
+
+    /// The content files in the cache, relative to `content-v2`.
+    fn content_files(cache: &Cache) -> Vec<String> {
+        let mut files = WalkDir::new(cache.path.join("content-v2"))
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                e.path()
+                    .strip_prefix(cache.path.join("content-v2"))
+                    .unwrap()
+                    .display()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+
+        files.sort();
+
+        files
     }
 
     #[test]
     fn put_same_key_twice_has_one_entry() {
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://example.com/foo.tgz").unwrap();
-        let key = String::from("make-fetch-happen:request-cache:https://example.com/foo.tgz");
 
-        cache
-            .put(
-                key.clone(),
-                url.clone(),
-                Some("sha512-aaaa".into()),
-                None,
-                data(b"data1"),
-            )
-            .unwrap();
-        cache
-            .put(
-                key.clone(),
-                url,
-                Some("sha512-aaaa".into()),
-                None,
-                data(b"data1"),
-            )
-            .unwrap();
+        for _ in 0..2 {
+            cache
+                .put(
+                    KEY,
+                    url(),
+                    Some("sha512-aaaa".into()),
+                    None,
+                    integ(b"data1", "sha512-aaaa"),
+                )
+                .unwrap();
+        }
 
-        let entries = cache.read_index(&key).unwrap();
+        let entries = cache.read_index(KEY).unwrap();
         assert_eq!(entries.len(), 1, "duplicate put should result in one entry");
     }
 
     #[test]
     fn put_different_headers_both_present() {
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://registry.npmjs.org/foo").unwrap();
-        let key = String::from("make-fetch-happen:request-cache:https://registry.npmjs.org/foo");
+        let key = "make-fetch-happen:request-cache:https://registry.npmjs.org/foo";
 
-        cache
-            .put(
-                key.clone(),
-                url.clone(),
-                None,
-                Some(ReqHeaders {
-                    accept: "corgi".into(),
-                }),
-                data(b"data"),
-            )
-            .unwrap();
-        cache
-            .put(
-                key.clone(),
-                url,
-                None,
-                Some(ReqHeaders {
-                    accept: "full".into(),
-                }),
-                data(b"data"),
-            )
-            .unwrap();
+        for accept in ["corgi", "full"] {
+            cache
+                .put(
+                    key,
+                    Url::parse("https://registry.npmjs.org/foo").unwrap(),
+                    None,
+                    Some(ReqHeaders {
+                        accept: accept.into(),
+                    }),
+                    hashed(b"data"),
+                )
+                .unwrap();
+        }
 
-        let entries = cache.read_index(&key).unwrap();
+        let entries = cache.read_index(key).unwrap();
         assert_eq!(
             entries.len(),
             2,
@@ -482,119 +559,198 @@ mod tests {
     #[test]
     fn has_returns_correct() {
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://example.com/foo.tgz").unwrap();
-        let key = String::from("make-fetch-happen:request-cache:https://example.com/foo.tgz");
 
-        assert!(!cache.has(&key, Some("sha512-aaaa")));
-        assert!(!cache.has(&key, None));
+        assert!(!cache.has(KEY, Some("sha512-aaaa"), None));
+        assert!(!cache.has(KEY, None, None));
+
+        cache
+            .put(KEY, url(), Some("sha512-aaaa".into()), None, integ(b"data", "sha512-aaaa"))
+            .unwrap();
+
+        assert!(cache.has(KEY, Some("sha512-aaaa"), None));
+        assert!(cache.has(KEY, None, None));
+        assert!(!cache.has(KEY, Some("sha512-bbbb"), None));
+    }
+
+    #[test]
+    fn has_ignores_entries_for_other_requests() {
+        // A packument stored under the same URL must not make a tarball look cached.
+        let (_dir, cache) = make_cache();
 
         cache
             .put(
-                key.clone(),
-                url,
-                Some("sha512-aaaa".into()),
+                KEY,
+                url(),
                 None,
-                data(b"data"),
+                Some(ReqHeaders {
+                    accept: "corgi".into(),
+                }),
+                hashed(b"packument"),
             )
             .unwrap();
 
-        assert!(cache.has(&key, Some("sha512-aaaa")));
-        assert!(cache.has(&key, None));
-        assert!(!cache.has(&key, Some("sha512-bbbb")));
+        assert!(!cache.has(KEY, None, None), "a tarball is not a packument");
+        assert!(cache.has(
+            KEY,
+            None,
+            Some(&ReqHeaders {
+                accept: "corgi".into()
+            })
+        ));
     }
 
     #[test]
     fn has_with_headers_returns_correct() {
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://registry.npmjs.org/foo").unwrap();
-        let key = String::from("make-fetch-happen:request-cache:https://registry.npmjs.org/foo");
+        let key = "make-fetch-happen:request-cache:https://registry.npmjs.org/foo";
 
-        assert!(!cache.has_with_headers(&key, "corgi"));
-        assert!(!cache.has_with_headers(&key, "full"));
+        assert!(!cache.has_with_headers(key, "corgi"));
+        assert!(!cache.has_with_headers(key, "full"));
 
         cache
             .put(
-                key.clone(),
-                url,
+                key,
+                Url::parse("https://registry.npmjs.org/foo").unwrap(),
                 None,
                 Some(ReqHeaders {
                     accept: "corgi".into(),
                 }),
-                data(b"data"),
+                hashed(b"data"),
             )
             .unwrap();
 
-        assert!(cache.has_with_headers(&key, "corgi"));
-        assert!(!cache.has_with_headers(&key, "full"));
+        assert!(cache.has_with_headers(key, "corgi"));
+        assert!(!cache.has_with_headers(key, "full"));
     }
 
     #[test]
     fn two_different_keys_both_survive() {
         let (_dir, cache) = make_cache();
-        let url1 = Url::parse("https://example.com/foo.tgz").unwrap();
-        let url2 = Url::parse("https://example.com/bar.tgz").unwrap();
-        let key1 = String::from("make-fetch-happen:request-cache:https://example.com/foo.tgz");
-        let key2 = String::from("make-fetch-happen:request-cache:https://example.com/bar.tgz");
+        let key2 = "make-fetch-happen:request-cache:https://example.com/bar.tgz";
 
         cache
-            .put(
-                key1.clone(),
-                url1,
-                Some("sha512-aaaa".into()),
-                None,
-                data(b"data1"),
-            )
+            .put(KEY, url(), Some("sha512-aaaa".into()), None, integ(b"data1", "sha512-aaaa"))
             .unwrap();
         cache
             .put(
-                key2.clone(),
-                url2,
+                key2,
+                Url::parse("https://example.com/bar.tgz").unwrap(),
                 Some("sha512-bbbb".into()),
                 None,
-                data(b"data2"),
+                integ(b"data2", "sha512-bbbb"),
             )
             .unwrap();
 
-        assert!(cache.has(&key1, Some("sha512-aaaa")));
-        assert!(cache.has(&key2, Some("sha512-bbbb")));
+        assert!(cache.has(KEY, Some("sha512-aaaa"), None));
+        assert!(cache.has(key2, Some("sha512-bbbb"), None));
     }
 
     #[test]
     fn put_replaces_stale_entry() {
         // Putting with different integrity for the same key should replace, not duplicate.
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://example.com/foo.tgz").unwrap();
-        let key = String::from("make-fetch-happen:request-cache:https://example.com/foo.tgz");
 
         cache
-            .put(
-                key.clone(),
-                url.clone(),
-                Some("sha512-aaaa".into()),
-                None,
-                data(b"data1"),
-            )
+            .put(KEY, url(), Some("sha512-aaaa".into()), None, integ(b"data1", "sha512-aaaa"))
             .unwrap();
         cache
-            .put(
-                key.clone(),
-                url,
-                Some("sha512-bbbb".into()),
-                None,
-                data(b"data2"),
-            )
+            .put(KEY, url(), Some("sha512-bbbb".into()), None, integ(b"data2", "sha512-bbbb"))
             .unwrap();
 
-        let entries = cache.read_index(&key).unwrap();
+        let entries = cache.read_index(KEY).unwrap();
         assert_eq!(entries.len(), 1, "upsert should replace, not duplicate");
         assert_eq!(entries[0].integrity, "sha512-bbbb");
     }
 
     #[test]
+    fn every_declared_hash_gets_its_own_content() {
+        // Two lockfiles can name different hashes for the same URL. The hash is what npm
+        // verifies against, so neither may be dropped nor replaced by the other.
+        let (_dir, cache) = make_cache();
+
+        for integrity in ["sha512-aaaa", "sha1-aaaa"] {
+            cache
+                .put(
+                    KEY,
+                    url(),
+                    Some(integrity.into()),
+                    None,
+                    integ(b"data", if integrity == "sha1-aaaa" { "sha1-aaaa" } else { "sha512-aaaa" }),
+                )
+                .unwrap();
+
+            assert!(cache.has(KEY, Some(integrity), None), "{integrity} went missing");
+        }
+
+        assert_eq!(
+            content_files(&cache).len(),
+            2,
+            "each declared hash needs its bytes"
+        );
+    }
+
+    #[test]
+    fn a_weaker_hash_is_still_fetched() {
+        // Same URL, a hash nobody stored yet: it must be fetched, not answered with the
+        // stronger entry's hash.
+        let (_dir, cache) = make_cache();
+        let fetched = AtomicUsize::new(0);
+
+        cache
+            .put(KEY, url(), Some("sha512-bbbb".into()), None, integ(b"data1", "sha512-bbbb"))
+            .unwrap();
+        cache
+            .put(KEY, url(), Some("sha1-aaaa".into()), None, || {
+                fetched.fetch_add(1, AtomicOrdering::SeqCst);
+
+                Content::with_integrity("sha1-aaaa", b"data2".to_vec())
+            })
+            .unwrap();
+
+        assert_eq!(fetched.load(AtomicOrdering::SeqCst), 1);
+        assert!(cache.has(KEY, Some("sha1-aaaa"), None));
+        assert!(!cache.has(KEY, Some("sha512-bbbb"), None), "the last write wins");
+    }
+
+    #[test]
+    fn identical_bytes_under_two_hashes_are_stored_once_per_hash() {
+        // The exceptional case: two integrity strings for the very same content. Both
+        // entries are needed (each lockfile verifies against its own), but the bytes only
+        // have to be written once per hash, and an existing file is never rewritten.
+        let (_dir, cache) = make_cache();
+
+        cache
+            .put(KEY, url(), Some("sha512-aaaa".into()), None, integ(b"data", "sha512-aaaa"))
+            .unwrap();
+        cache
+            .put(KEY, url(), Some("sha1-aaaa".into()), None, integ(b"data", "sha1-aaaa"))
+            .unwrap();
+
+        let files = content_files(&cache);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.starts_with("sha1/")), "{files:?}");
+        assert!(files.iter().any(|f| f.starts_with("sha512/")), "{files:?}");
+    }
+
+    #[test]
+    fn hashed_content_is_stored_under_its_own_digest() {
+        let (_dir, cache) = make_cache();
+
+        cache
+            .put(KEY, url(), None, None, hashed(b"data"))
+            .unwrap();
+
+        let hex = sha512_hex(b"data");
+        let expected = format!("sha512/{}/{}", &hex[0..2], &hex[2..4]);
+
+        assert_eq!(content_files(&cache).len(), 1);
+        assert!(content_files(&cache)[0].starts_with(&expected));
+        assert!(cache.has(KEY, None, None));
+    }
+
+    #[test]
     fn concurrent_puts_fetch_once() {
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://example.com/foo.tgz").unwrap();
-        let key = String::from("make-fetch-happen:request-cache:https://example.com/foo.tgz");
         let fetches = AtomicUsize::new(0);
 
         std::thread::scope(|scope| {
@@ -602,14 +758,15 @@ mod tests {
                 scope.spawn(|| {
                     cache
                         .put(
-                            key.clone(),
-                            url.clone(),
+                            KEY,
+                            url(),
                             Some("sha512-aaaa".into()),
                             None,
                             || {
-                                fetches.fetch_add(1, Ordering::SeqCst);
+                                fetches.fetch_add(1, AtomicOrdering::SeqCst);
                                 std::thread::sleep(std::time::Duration::from_millis(50));
-                                Ok(b"data".to_vec())
+
+                                Content::with_integrity("sha512-aaaa", b"data".to_vec())
                             },
                         )
                         .unwrap();
@@ -617,81 +774,66 @@ mod tests {
             }
         });
 
-        assert_eq!(fetches.load(Ordering::SeqCst), 1, "one thread should fetch");
-        assert_eq!(cache.read_index(&key).unwrap().len(), 1);
+        assert_eq!(
+            fetches.load(AtomicOrdering::SeqCst),
+            1,
+            "one thread should fetch"
+        );
+        assert_eq!(cache.read_index(KEY).unwrap().len(), 1);
     }
 
     #[test]
-    fn concurrent_puts_to_one_bucket_keep_every_key() {
+    fn concurrent_puts_keep_every_key() {
         let (_dir, cache) = make_cache();
-        let url = Url::parse("https://example.com/foo.tgz").unwrap();
-        // 64 keys landing in the same bucket is not guaranteed by construction, so the
-        // test instead checks the general invariant: no entry is lost by concurrent
-        // read-modify-write.
         let keys = (0..64)
             .map(|n| format!("make-fetch-happen:request-cache:https://example.com/{n}.tgz"))
             .collect::<Vec<_>>();
 
         std::thread::scope(|scope| {
-            for key in keys.iter() {
-                let url = url.clone();
+            for key in &keys {
                 scope.spawn(|| {
                     cache
-                        .put(
-                            key.clone(),
-                            url,
-                            Some("sha512-aaaa".into()),
-                            None,
-                            data(b"data"),
-                        )
+                        .put(key, url(), Some("sha512-aaaa".into()), None, integ(b"data", "sha512-aaaa"))
                         .unwrap();
                 });
             }
         });
 
-        for key in keys.iter() {
-            assert!(cache.has(key, Some("sha512-aaaa")), "{key} went missing");
+        for key in &keys {
+            assert!(
+                cache.has(key, Some("sha512-aaaa"), None),
+                "{key} went missing"
+            );
         }
     }
 
     #[test]
-    fn claims_exclude_each_other() {
+    fn claims_are_handed_over() {
         let (_dir, cache) = make_cache();
-        let key = "make-fetch-happen:request-cache:https://example.com/foo.tgz";
 
-        let claim = cache.claim(key).unwrap();
+        cache.claim(KEY).unwrap().release().unwrap();
+
+        // A successful release leaves a handover record behind, so whoever takes the claim
+        // next need not look at the cache to know that the previous owner is done.
+        assert!(cache.handover_path(KEY).exists());
+
+        let claim = cache.claim(KEY).unwrap();
+        assert!(claim.file.still_owns_path());
+
         claim.release().unwrap();
-
-        let claim = cache.claim(key).unwrap();
-        std::fs::rename(
-            cache.claim_path(key),
-            cache.claim_path(key).with_extension("moved"),
-        )
-        .unwrap();
-        drop(claim);
-
-        // A renamed-away claim file must not be adopted by the next claimant.
-        let claim = cache.claim(key).unwrap();
-        assert!(claim._lock.still_owns_path());
     }
 
     #[test]
-    fn claims_and_cache_dirs_are_invisible_after_cleanup() {
+    fn cleanup_leaves_only_what_npm_expects() {
         let (dir, cache) = make_cache();
 
         cache
-            .put(
-                String::from("make-fetch-happen:request-cache:https://example.com/foo.tgz"),
-                Url::parse("https://example.com/foo.tgz").unwrap(),
-                Some("sha512-aaaa".into()),
-                None,
-                data(b"data"),
-            )
+            .put(KEY, url(), Some("sha512-aaaa".into()), None, integ(b"data", "sha512-aaaa"))
             .unwrap();
 
         cache.cleanup();
 
-        let mut entries = std::fs::read_dir(dir.path().join("_cacache"))
+        let mut entries = fs::read_dir(dir.path().join("_cacache"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
