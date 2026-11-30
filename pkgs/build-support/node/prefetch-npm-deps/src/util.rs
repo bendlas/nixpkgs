@@ -12,7 +12,6 @@ use serde_json::{Map, Value};
 use sha2::Sha256;
 use std::{
     env,
-    fs,
     io::{self, Read},
     path::Path,
 };
@@ -103,26 +102,6 @@ pub fn get_url_body_with_retry(url: &Url) -> Result<Vec<u8>, anyhow::Error> {
             retry_after: _,
         } => err,
     })
-}
-
-/// Write `data` to `path` atomically: the file appears complete, or not at all.
-///
-/// The temporary file is created next to `dir` rather than inside it, since everything in
-/// `dir` ends up in the hash of the output, and renamed into place from there.
-pub fn write_atomic(dir: &Path, path: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let tmp_dir = tempfile::Builder::new()
-        .prefix(".prefetch-npm-deps-")
-        .tempdir_in(
-            dir.parent()
-                .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", dir.display()))?,
-        )?;
-
-    let tmp = tmp_dir.path().join("file");
-
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
-
-    Ok(())
 }
 
 pub fn make_sri_hash(path: &Path) -> Result<String, NarError> {
