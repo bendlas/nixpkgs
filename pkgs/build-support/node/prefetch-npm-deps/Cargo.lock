@@ -786,7 +786,6 @@ dependencies = [
  "digest",
  "env_logger",
  "isahc",
- "libc",
  "log",
  "nix-nar",
  "rayon",

@@ -1,6 +1,6 @@
 #![warn(clippy::pedantic)]
 
-use crate::cacache::{Cache, Content, Key, ReqHeaders};
+use crate::cacache::{Cache, Key, ReqHeaders};
 use anyhow::{anyhow, bail};
 use log::info;
 use rayon::prelude::*;
@@ -16,7 +16,6 @@ use url::Url;
 use walkdir::WalkDir;
 
 mod cacache;
-mod lock;
 mod parse;
 mod util;
 
@@ -146,41 +145,45 @@ fn fetch_packuments(
         .into_par_iter()
         .try_for_each(|(package_name, requested_versions)| {
             let packument_url = get_packument_url("https://registry.npmjs.org", &package_name)?;
-            let key = format!("make-fetch-happen:request-cache:{packument_url}");
-
-            // Skip the network fetch entirely if both corgi and full variants
-            // are already in the cache (reentrant prefetch).
-            if cache.has_with_headers(&key, CORGI_DOC) && cache.has_with_headers(&key, FULL_DOC) {
-                return Ok(());
-            }
 
             match util::get_url_body_with_retry(&packument_url) {
                 Ok(packument_data) => {
                     let normalized_data =
                         normalize_packument(&package_name, &packument_data, &requested_versions)?;
 
-                    // Write whichever variant is missing; `put` skips the ones a peer
-                    // process has added in the meantime.
                     // npm's make-fetch-happen uses the URL-encoded form for cache keys
                     // e.g., "https://registry.npmjs.org/@types%2freact-dom" not "@types/react-dom"
                     // We must use the encoded form in both the cache key string AND the metadata URL
-                    for accept in [CORGI_DOC, FULL_DOC] {
-                        cache
-                            .put(
-                                &key,
-                                packument_url.clone(),
-                                None, // Packuments don't have integrity hashes
-                                Some(ReqHeaders {
-                                    accept: String::from(accept),
-                                }),
-                                || Ok(Content::hashed(normalized_data.clone())),
-                            )
-                            .map_err(|e| {
-                                anyhow!(
-                                    "couldn't insert packument cache entry ({accept}) for {package_name}: {e:?}"
-                                )
-                            })?;
-                    }
+
+                    // Cache with corgiDoc header (for initial requests)
+                    cache
+                        .put(
+                            format!("make-fetch-happen:request-cache:{packument_url}"),
+                            packument_url.clone(),
+                            &normalized_data,
+                            None, // Packuments don't have integrity hashes
+                            Some(ReqHeaders {
+                                accept: String::from(CORGI_DOC),
+                            }),
+                        )
+                        .map_err(|e| {
+                            anyhow!("couldn't insert packument cache entry (corgi) for {package_name}: {e:?}")
+                        })?;
+
+                    // Cache with fullDoc header (for workspace/full metadata requests)
+                    cache
+                        .put(
+                            format!("make-fetch-happen:request-cache:{packument_url}"),
+                            packument_url.clone(),
+                            &normalized_data,
+                            None,
+                            Some(ReqHeaders {
+                                accept: String::from(FULL_DOC),
+                            }),
+                        )
+                        .map_err(|e| {
+                            anyhow!("couldn't insert packument cache entry (full) for {package_name}: {e:?}")
+                        })?;
                 }
                 Err(e) => {
                     // Log but don't fail - some packages might not need packuments
@@ -446,33 +449,18 @@ fn main() -> anyhow::Result<()> {
 
     // Fetch and cache tarballs
     packages.into_par_iter().try_for_each(|package| {
-        let key = format!("make-fetch-happen:request-cache:{}", package.url);
+        let tarball = package
+            .tarball()
+            .map_err(|e| anyhow!("couldn't fetch {} at {}: {e:?}", package.name, package.url))?;
         let integrity = package.integrity().map(ToString::to_string);
-
-        // Skip download if this dependency is already in the cache (reentrant prefetch).
-        if cache.has(&key, integrity.as_deref(), None) {
-            info!("Skipping already-cached dependency: {}", package.name);
-            return Ok(());
-        }
 
         cache
             .put(
-                &key,
-                package.url.clone(),
-                integrity.clone(),
+                format!("make-fetch-happen:request-cache:{}", package.url),
+                package.url,
+                &tarball,
+                integrity,
                 None, // tarballs don't need special request headers
-                || {
-                    let tarball = package.tarball().map_err(|e| {
-                        anyhow!("couldn't fetch {} at {}: {e:?}", package.name, package.url)
-                    })?;
-
-                    // A registry tarball is stored as whatever its lockfile declares; for a
-                    // git dependency the tarball is ours, so we hash it ourselves.
-                    match integrity.as_deref() {
-                        Some(integrity) => Content::with_integrity(integrity, tarball),
-                        None => Ok(Content::hashed(tarball)),
-                    }
-                },
             )
             .map_err(|e| anyhow!("couldn't insert cache entry for {}: {e:?}", package.name))?;
 
@@ -487,16 +475,10 @@ fn main() -> anyhow::Result<()> {
 
     if fetcher_version >= 2 {
         fetch_packuments(&cache, package_versions)?;
-        util::write_atomic(
-            out,
-            &out.join(".fetcher-version"),
-            fetcher_version.to_string().as_bytes(),
-        )?;
+        fs::write(out.join(".fetcher-version"), format!("{fetcher_version}"))?;
     }
 
-    cache.cleanup();
-
-    util::write_atomic(out, &out.join("package-lock.json"), lock_content.as_bytes())?;
+    fs::write(out.join("package-lock.json"), lock_content)?;
 
     if print_hash {
         println!("{}", util::make_sri_hash(out)?);
