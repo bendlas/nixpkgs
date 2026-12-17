@@ -382,6 +382,25 @@ def boot_path(file: Path) -> Path:
     )
 
 
+def entry_version(generation: int, specialisation: str | None, parent: BootSpec) -> str:
+    """Return a version that deterministically orders entries in the boot menu.
+
+    systemd-boot sorts entries with the same sort-key and machine-id by version
+    in descending order using strverscmp_improved(). The base entry uses the
+    bare generation number; specialisations use a tilde suffix, which sorts
+    below the base entry in UAPI.10 version ordering. Reversed ranks over the
+    sorted specialisation names make descending version sort put the base
+    entry first, followed by the specialisations in ascending name order.
+    """
+    if specialisation is None:
+        return str(generation)
+
+    names = sorted(parent.specialisations)
+    rank = len(names) - names.index(specialisation)
+    width = len(str(len(names)))
+    return f"{generation}~{rank:0{width}d}"
+
+
 def boot_file(
     profile: str | None,
     generation: int,
@@ -389,6 +408,7 @@ def boot_file(
     machine_id: str | None,
     bootspec: BootSpec,
 ) -> tuple[BootFileList, str]:
+    version = entry_version(generation, specialisation, bootspec)
     if specialisation:
         bootspec = bootspec.specialisations[specialisation]
     kernel = BootFile.from_source(bootspec.kernel)
@@ -416,7 +436,7 @@ def boot_file(
     boot_entry = (
         [
             f"title {title}",
-            f"version {generation}",
+            f"version {version}",
             f"linux /{str(kernel.path)}",
             f"initrd /{str(initrd.path)}",
         ]

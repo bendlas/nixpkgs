@@ -97,7 +97,29 @@ def write_loader_conf(esp: Path, timeout: str, editor: bool, console_mode: str) 
     (conf_dir / "loader.conf").write_text("\n".join(lines) + "\n")
 
 
-def write_entry_doc(esp: Path, doc: dict, label_suffix: str = "") -> str:
+def entry_version(specialisations: list[str], specialisation: str | None) -> str:
+    """Return a version that deterministically orders entries in the boot menu.
+
+    The installer only writes one generation, but its base entry and
+    specialisations otherwise tie on sort-key and version and would fall back
+    to content-hash filenames for their menu order. systemd-boot sorts versions
+    in descending order; the base gets version 0 and specialisations get
+    reversed ranks below it so they appear in ascending name order.
+    """
+    if specialisation is None:
+        return "0"
+
+    rank = len(specialisations) - specialisations.index(specialisation)
+    width = len(str(len(specialisations)))
+    return f"0~{rank:0{width}d}"
+
+
+def write_entry_doc(
+    esp: Path,
+    doc: dict,
+    label_suffix: str | None = None,
+    specialisations: list[str] | None = None,
+) -> str:
     """Write a single BLS entry from a bootspec *document*; return its filename.
 
     A bootspec document bundles ``org.nixos.bootspec.v1`` with the
@@ -120,9 +142,11 @@ def write_entry_doc(esp: Path, doc: dict, label_suffix: str = "") -> str:
     devicetree = sb.get("devicetree")
 
     title = DISTRO_NAME if not label_suffix else f"{DISTRO_NAME} ({label_suffix})"
+    if specialisations is None:
+        specialisations = sorted(doc.get("org.nixos.specialisation.v1", {}))
     entry_lines = [
         f"title {title}",
-        f"version {label}",
+        f"version {entry_version(specialisations, label_suffix)}",
     ]
 
     (esp / NIXOS_DIR).mkdir(parents=True, exist_ok=True)
@@ -205,8 +229,15 @@ def main() -> None:
     # System specialisations are embedded in the bootspec as their own
     # documents; give each its own BLS entry (kernel/initrd are shared on the
     # ESP via content-addressed names).
-    for name, spec_doc in doc.get("org.nixos.specialisation.v1", {}).items():
-        sp_entry = write_entry_doc(esp, spec_doc, label_suffix=name)
+    specialisations = sorted(doc.get("org.nixos.specialisation.v1", {}))
+    for name in specialisations:
+        spec_doc = doc["org.nixos.specialisation.v1"][name]
+        sp_entry = write_entry_doc(
+            esp,
+            spec_doc,
+            label_suffix=name,
+            specialisations=specialisations,
+        )
         print(f"  specialisation '{name}': loader/entries/{sp_entry}")
 
 
