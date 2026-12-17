@@ -8,18 +8,21 @@ let
   testScriptPreamble =
     # python
     ''
+      import json
+      import re
+
       def check_current_system(system_path):
           machine.succeed(f'test $(readlink -f /run/current-system) = "{system_path}"')
 
       def check_generation(generation: int, tries_left=0, tries_failed=0, specialisation=None) -> list[str]:
           if specialisation:
               title = f"NixOS ({specialisation})"
+              match = f"grep --line-regexp --fixed-strings --files-with-matches 'version {generation}~' /boot/loader/entries/nixos-*.conf | xargs grep --line-regexp --fixed-strings --files-with-matches 'title {title} (Generation {generation} NixOS'"
           else:
               title = "NixOS"
+              match = f"grep --line-regexp --fixed-strings --files-with-matches 'version {generation}' /boot/loader/entries/nixos-*.conf | xargs grep --line-regexp --fixed-strings --files-with-matches 'title {title} (Generation {generation} NixOS'"
 
-          conf_files = machine.succeed(
-              f"grep --line-regexp --fixed-strings --files-with-matches 'version {generation}' /boot/loader/entries/nixos-*.conf | xargs grep --fixed-strings --files-with-matches 'title {title} (Generation {generation} NixOS'"
-          ).split("\n")
+          conf_files = machine.succeed(match).split("\n")
 
           suffix = ""
           if tries_left:
@@ -352,7 +355,8 @@ in
     }
   );
 
-  # Check that specialisations create corresponding boot entries.
+  # Check that specialisations create corresponding boot entries and that
+  # entry versions give a deterministic menu order.
   specialisation = runTest (
     { pkgs, lib, ... }:
     {
@@ -366,6 +370,9 @@ in
         { pkgs, lib, ... }:
         {
           imports = [ common ];
+          specialisation.zeta.configuration = { };
+          specialisation.alpha.configuration = { };
+          specialisation.middle.configuration = { };
           specialisation.something.configuration = {
             boot.loader.systemd-boot.sortKey = "something";
 
@@ -387,6 +394,10 @@ in
         };
 
       testScript =
+        { nodes, ... }:
+        let
+          other_system = nodes.machine.system.build.toplevel;
+        in
         # python
         ''
           ${testScriptPreamble}
@@ -398,6 +409,33 @@ in
           machine.succeed(
               f"grep --fixed-strings --line-regexp 'sort-key something' {" ".join(conf_files)}"
           )
+
+          def entry_order():
+              listing = machine.succeed("bootctl list --json=short")
+              return [re.sub(r" \\(Generation .*", "", entry["title"]) for entry in json.loads(listing)]
+
+          def expected_order():
+              return [
+                  "NixOS",
+                  "NixOS (alpha)",
+                  "NixOS (middle)",
+                  "NixOS (zeta)",
+                  "NixOS (something)",
+              ]
+
+          order = entry_order()
+          assert order[:5] == expected_order(), order
+
+          # A new generation must keep the same ordering and be listed first.
+          machine.succeed(
+              f"nix-env -p /nix/var/nix/profiles/system --set ${other_system}"
+          )
+          machine.succeed(
+              "${other_system}/bin/switch-to-configuration boot"
+          )
+
+          order = entry_order()
+          assert order == expected_order() + expected_order(), order
 
           ${lib.optionalString pkgs.stdenv.hostPlatform.isAarch64
             #python
